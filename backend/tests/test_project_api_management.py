@@ -5,6 +5,7 @@ from app.database import Base, get_db, get_engine
 from app.main import app
 from app.models import User
 from app.routers.schemas import ApiCreate, ApiUpdate
+from app.security.dependencies import get_current_user
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
@@ -26,21 +27,28 @@ def management_client(tmp_path):
         finally:
             session.close()
 
+    def override_current_user():
+        with Session(engine) as db:
+            return db.query(User).one()
+
     app.dependency_overrides[get_db] = override_db
+    app.dependency_overrides[get_current_user] = override_current_user
     try:
         yield TestClient(app)
     finally:
         app.dependency_overrides.pop(get_db, None)
+        app.dependency_overrides.pop(get_current_user, None)
 
 
 def test_project_api_discovery_workflow(management_client: TestClient) -> None:
+    # owner_id is now set server-side from the token; not accepted from the request body
     project_response = management_client.post(
-        "/projects", json={"name": "Inventory Project", "owner_id": 1}
+        "/projects", json={"name": "Inventory Project"}
     )
     assert project_response.status_code == 201
     project = project_response.json()
     assert project["name"] == "Inventory Project"
-    assert project["owner_id"] == 1
+    assert project["owner_id"] == 1  # first user in fresh DB always gets id=1
 
     api_response = management_client.post(
         f"/projects/{project['id']}/apis",
@@ -84,10 +92,14 @@ def test_project_api_discovery_workflow(management_client: TestClient) -> None:
 
 
 def test_project_and_api_validation_and_cascade_delete(management_client: TestClient) -> None:
-    missing_owner = management_client.post(
-        "/projects", json={"name": "Invalid", "owner_id": 999}
+    # owner_id in request body is now ignored; ownership always comes from authentication token.
+    # Supplying a fake owner_id creates a valid project owned by the authenticated user.
+    response = management_client.post(
+        "/projects", json={"name": "Token-owned", "owner_id": 999}
     )
-    assert missing_owner.status_code == 404
+    assert response.status_code == 201
+    # Server sets owner_id from the token, not from the request body
+    assert response.json()["owner_id"] != 999
 
     missing_project = management_client.post(
         "/projects/999/apis", json={"name": "Orphan API"}
@@ -95,7 +107,7 @@ def test_project_and_api_validation_and_cascade_delete(management_client: TestCl
     assert missing_project.status_code == 404
 
     project = management_client.post(
-        "/projects", json={"name": "Delete Me", "owner_id": 1}
+        "/projects", json={"name": "Delete Me"}
     ).json()
     invalid_url = management_client.post(
         f"/projects/{project['id']}/apis",
@@ -148,7 +160,7 @@ def test_api_update_rejects_credentials_before_database_write(
     management_client: TestClient,
 ) -> None:
     project = management_client.post(
-        "/projects", json={"name": "Update Validation", "owner_id": 1}
+        "/projects", json={"name": "Update Validation"}
     ).json()
     api = management_client.post(
         f"/projects/{project['id']}/apis",

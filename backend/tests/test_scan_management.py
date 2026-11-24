@@ -12,6 +12,7 @@ from app.main import app
 from app.models import Api, Endpoint, Evidence, Finding, Project, Scan, ScanHistory, User
 from app.routers import scans as scans_router
 from app.scan_runner import cancel_scan, register_runtime_config
+from app.security.dependencies import get_current_user
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -28,15 +29,21 @@ def scan_client(tmp_path):
         with Session(engine) as db:
             yield db
 
+    def override_current_user():
+        with Session(engine) as db:
+            return db.get(User, 1)
+
     app.dependency_overrides[get_db] = override_db
+    app.dependency_overrides[get_current_user] = override_current_user
     try:
         yield TestClient(app), engine
     finally:
         app.dependency_overrides.pop(get_db, None)
+        app.dependency_overrides.pop(get_current_user, None)
 
 
 def _register_api(client: TestClient, base_url: str = "http://127.0.0.1:8101") -> int:
-    project = client.post("/projects", json={"name": "Scan project", "owner_id": 1}).json()
+    project = client.post("/projects", json={"name": "Scan project"}).json()
     api = client.post(
         f"/projects/{project['id']}/apis",
         json={"name": "Synthetic API", "base_url": base_url},

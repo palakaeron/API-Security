@@ -17,9 +17,11 @@ import json
 import types
 
 import pytest
+from app.database import Base, get_db
 from app.discovery.diff import diff_endpoints
 from app.discovery.models import DiscoveredEndpoint
 from app.discovery.persistence import import_endpoints, metadata
+from app.security.dependencies import get_current_user
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 
@@ -186,15 +188,18 @@ def client(tmp_path, monkeypatch):
 
     The endpoint functions reference the module-level ``settings`` object at
     call time, so we patch ``app.main.settings`` directly after import.
+    The discovery routes now require authentication, so we also override
+    ``get_db`` and ``get_current_user`` to return the temp-DB owner.
     """
     db_path = tmp_path / "test.db"
     db_url = f"sqlite:///{db_path}"
 
-    # Build the tables in the temp DB.
+    # Build all ORM tables (User/Project/Api) and the discovery metadata table.
     from app.discovery.persistence import metadata as disc_meta  # noqa: PLC0415
     from sqlalchemy import create_engine as _ce
 
     engine = _ce(db_url)
+    Base.metadata.create_all(engine)
     disc_meta.create_all(engine)
 
     from app.models import Api, Project, User
@@ -223,9 +228,25 @@ def client(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(main_module, "settings", fake_settings)
 
+    # Override get_db and get_current_user so the authenticated discovery
+    # routes use the temp database and resolve to the owner created above.
+    def override_db():
+        with Session(engine) as db:
+            yield db
+
+    def override_current_user():
+        with Session(engine) as db:
+            return db.get(User, 1)
+
     from app.main import app as fastapi_app
 
-    return TestClient(fastapi_app), db_url
+    fastapi_app.dependency_overrides[get_db] = override_db
+    fastapi_app.dependency_overrides[get_current_user] = override_current_user
+    try:
+        yield TestClient(fastapi_app), db_url
+    finally:
+        fastapi_app.dependency_overrides.pop(get_db, None)
+        fastapi_app.dependency_overrides.pop(get_current_user, None)
 
 
 class TestTrafficEndpoint:
@@ -327,7 +348,8 @@ class TestDiffEndpoint:
 
     def test_diff_endpoint_empty_when_no_traffic(self, client) -> None:
         tc, db_url = client
-        response = tc.get("/discovery/diff/999")  # unknown api_id
+        # api_id=5 is owned by the fixture user and has no traffic seeded.
+        response = tc.get("/discovery/diff/5")
         assert response.status_code == 200
         body = response.json()
         assert body["shadow"] == []

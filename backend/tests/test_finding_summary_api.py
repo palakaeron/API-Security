@@ -6,6 +6,7 @@ import pytest
 from app.database import Base, get_db, get_engine
 from app.main import app
 from app.models import Api, Endpoint, Evidence, Finding, Project, Scan, User
+from app.security.dependencies import get_current_user
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
@@ -22,11 +23,17 @@ def findings_client(tmp_path):
         with Session(engine) as db:
             yield db
 
+    def override_current_user():
+        with Session(engine) as db:
+            return db.get(User, 1)
+
     app.dependency_overrides[get_db] = override_db
+    app.dependency_overrides[get_current_user] = override_current_user
     try:
         yield TestClient(app), engine
     finally:
         app.dependency_overrides.pop(get_db, None)
+        app.dependency_overrides.pop(get_current_user, None)
 
 
 def _scan(engine, *, incomplete: bool = False) -> tuple[int, int, int]:

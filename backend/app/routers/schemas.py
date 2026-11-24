@@ -54,7 +54,6 @@ def _validate_base_url(value: AnyHttpUrl | None) -> AnyHttpUrl | None:
 
 class ProjectCreate(BaseModel):
     name: str = Field(min_length=1, max_length=200)
-    owner_id: int = Field(gt=0)
     org_id: int | None = Field(default=None, gt=0)
 
 

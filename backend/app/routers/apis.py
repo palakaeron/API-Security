@@ -10,7 +10,7 @@ from app.database import get_db
 from app.discovery.models import ImportValidationError
 from app.discovery.parsers import parse_openapi, parse_postman
 from app.discovery.persistence import import_endpoints
-from app.models import Api, Endpoint, Project
+from app.models import Api, Endpoint, Project, User
 from app.routers.schemas import (
     ApiCreate,
     ApiListResponse,
@@ -20,18 +20,32 @@ from app.routers.schemas import (
     DiscoveryImportResponse,
     EndpointListResponse,
 )
+from app.security.dependencies import get_current_user
 
 router = APIRouter(tags=["apis"])
 DbSession = Annotated[Session, Depends(get_db)]
+CurrentUser = Annotated[User, Depends(get_current_user)]
 
 
 def _normalise_base_url(value) -> str | None:
     return str(value).rstrip("/") if value is not None else None
 
 
-def _get_api(db: Session, api_id: int) -> Api:
+def _get_project_owned_by(db: Session, project_id: int, user_id: int) -> Project:
+    """Load a project by ID, returning 404 if missing or not owned by user_id."""
+    project = db.get(Project, project_id)
+    if project is None or project.owner_id != user_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="project not found")
+    return project
+
+
+def _get_api_owned_by(db: Session, api_id: int, user_id: int) -> Api:
+    """Load an API by ID, returning 404 if missing or its project is not owned by user_id."""
     api = db.get(Api, api_id)
     if api is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="api not found")
+    project = db.get(Project, api.project_id)
+    if project is None or project.owner_id != user_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="api not found")
     return api
 
@@ -42,10 +56,9 @@ def _get_api(db: Session, api_id: int) -> Api:
     status_code=status.HTTP_201_CREATED,
 )
 def register_api(
-    project_id: int, payload: ApiCreate, db: DbSession
+    project_id: int, payload: ApiCreate, db: DbSession, current_user: CurrentUser
 ) -> Api:
-    if db.get(Project, project_id) is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="project not found")
+    _get_project_owned_by(db, project_id, current_user.id)
     values = payload.model_dump()
     values["base_url"] = _normalise_base_url(values.get("base_url"))
     api = Api(project_id=project_id, **values)
@@ -59,11 +72,11 @@ def register_api(
 def list_project_apis(
     project_id: int,
     db: DbSession,
+    current_user: CurrentUser,
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> ApiListResponse:
-    if db.get(Project, project_id) is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="project not found")
+    _get_project_owned_by(db, project_id, current_user.id)
     condition = Api.project_id == project_id
     total = db.scalar(select(func.count()).select_from(Api).where(condition)) or 0
     items = list(
@@ -73,13 +86,15 @@ def list_project_apis(
 
 
 @router.get("/apis/{api_id}", response_model=ApiRead)
-def get_api(api_id: int, db: DbSession) -> Api:
-    return _get_api(db, api_id)
+def get_api(api_id: int, db: DbSession, current_user: CurrentUser) -> Api:
+    return _get_api_owned_by(db, api_id, current_user.id)
 
 
 @router.patch("/apis/{api_id}", response_model=ApiRead)
-def update_api(api_id: int, payload: ApiUpdate, db: DbSession) -> Api:
-    api = _get_api(db, api_id)
+def update_api(
+    api_id: int, payload: ApiUpdate, db: DbSession, current_user: CurrentUser
+) -> Api:
+    api = _get_api_owned_by(db, api_id, current_user.id)
     changes = payload.model_dump(exclude_unset=True)
     if not changes:
         raise HTTPException(
@@ -96,8 +111,8 @@ def update_api(api_id: int, payload: ApiUpdate, db: DbSession) -> Api:
 
 
 @router.delete("/apis/{api_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_api(api_id: int, db: DbSession) -> None:
-    api = _get_api(db, api_id)
+def delete_api(api_id: int, db: DbSession, current_user: CurrentUser) -> None:
+    api = _get_api_owned_by(db, api_id, current_user.id)
     db.delete(api)
     db.commit()
 
@@ -106,10 +121,11 @@ def delete_api(api_id: int, db: DbSession) -> None:
 def list_api_endpoints(
     api_id: int,
     db: DbSession,
+    current_user: CurrentUser,
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
 ) -> EndpointListResponse:
-    _get_api(db, api_id)
+    _get_api_owned_by(db, api_id, current_user.id)
     condition = Endpoint.api_id == api_id
     total = db.scalar(select(func.count()).select_from(Endpoint).where(condition)) or 0
     items = list(
@@ -128,8 +144,9 @@ def import_api_discovery(
     api_id: int,
     payload: DiscoveryImportRequest,
     db: DbSession,
+    current_user: CurrentUser,
 ) -> DiscoveryImportResponse:
-    _get_api(db, api_id)
+    _get_api_owned_by(db, api_id, current_user.id)
     try:
         endpoints = (
             parse_openapi(payload.content)

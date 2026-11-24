@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.database import get_db
 from app.detectors.sanitiser import sanitise_body
-from app.models import Api, Endpoint, Finding, Scan, ScanHistory
+from app.models import Api, Endpoint, Finding, Project, Scan, ScanHistory, User
 from app.risk_scoring import aggregate_finding_risk, summarize_detector_coverage
 from app.routers.schemas import (
     EvidenceRead,
@@ -29,14 +29,32 @@ from app.scan_runner import (
     submit_scan,
     validate_scan_inventory,
 )
+from app.security.dependencies import get_current_user
 
 router = APIRouter(tags=["scans"])
 DbSession = Annotated[Session, Depends(get_db)]
+CurrentUser = Annotated[User, Depends(get_current_user)]
 
 
-def _get_scan(db: Session, scan_id: int) -> Scan:
+def _get_api_owned_by(db: Session, api_id: int, user_id: int) -> Api:
+    """Load an API, returning 404 if missing or its project is not owned by user_id."""
+    api = db.get(Api, api_id)
+    if api is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="api not found")
+    project = db.get(Project, api.project_id)
+    if project is None or project.owner_id != user_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="api not found")
+    return api
+
+
+def _get_scan_owned_by(db: Session, scan_id: int, user_id: int) -> Scan:
+    """Load a scan, returning 404 if missing or its api → project is not owned by user_id."""
     scan = db.get(Scan, scan_id)
     if scan is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="scan not found")
+    api = db.get(Api, scan.api_id)
+    project = db.get(Project, api.project_id) if api is not None else None
+    if api is None or project is None or project.owner_id != user_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="scan not found")
     return scan
 
@@ -136,9 +154,10 @@ def _scan_summary(scan: Scan, findings: list[Finding]) -> ScanSummaryRead:
     response_model=ScanRead,
     status_code=status.HTTP_202_ACCEPTED,
 )
-def create_scan(api_id: int, payload: ScanCreate, db: DbSession) -> Scan:
-    if db.get(Api, api_id) is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="api not found")
+def create_scan(
+    api_id: int, payload: ScanCreate, db: DbSession, current_user: CurrentUser
+) -> Scan:
+    _get_api_owned_by(db, api_id, current_user.id)
     endpoints = list(
         db.scalars(select(Endpoint).where(Endpoint.api_id == api_id).order_by(Endpoint.id))
     )
@@ -167,11 +186,11 @@ def create_scan(api_id: int, payload: ScanCreate, db: DbSession) -> Scan:
 def list_scans(
     api_id: int,
     db: DbSession,
+    current_user: CurrentUser,
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> ScanListResponse:
-    if db.get(Api, api_id) is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="api not found")
+    _get_api_owned_by(db, api_id, current_user.id)
     condition = Scan.api_id == api_id
     total = db.scalar(select(func.count()).select_from(Scan).where(condition)) or 0
     items = list(
@@ -181,12 +200,13 @@ def list_scans(
 
 
 @router.get("/scans/{scan_id}", response_model=ScanRead)
-def get_scan(scan_id: int, db: DbSession) -> Scan:
-    return _get_scan(db, scan_id)
+def get_scan(scan_id: int, db: DbSession, current_user: CurrentUser) -> Scan:
+    return _get_scan_owned_by(db, scan_id, current_user.id)
 
 
 @router.post("/scans/{scan_id}/cancel", response_model=ScanRead)
-def request_cancel(scan_id: int, db: DbSession) -> Scan:
+def request_cancel(scan_id: int, db: DbSession, current_user: CurrentUser) -> Scan:
+    _get_scan_owned_by(db, scan_id, current_user.id)
     scan = cancel_scan(db, scan_id)
     if scan is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="scan not found")
@@ -194,8 +214,10 @@ def request_cancel(scan_id: int, db: DbSession) -> Scan:
 
 
 @router.get("/scans/{scan_id}/history", response_model=ScanHistoryListResponse)
-def get_scan_history(scan_id: int, db: DbSession) -> ScanHistoryListResponse:
-    _get_scan(db, scan_id)
+def get_scan_history(
+    scan_id: int, db: DbSession, current_user: CurrentUser
+) -> ScanHistoryListResponse:
+    _get_scan_owned_by(db, scan_id, current_user.id)
     items = list(
         db.scalars(
             select(ScanHistory)
@@ -210,10 +232,11 @@ def get_scan_history(scan_id: int, db: DbSession) -> ScanHistoryListResponse:
 def list_scan_findings(
     scan_id: int,
     db: DbSession,
+    current_user: CurrentUser,
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
 ) -> FindingListResponse:
-    _get_scan(db, scan_id)
+    _get_scan_owned_by(db, scan_id, current_user.id)
     condition = Finding.scan_id == scan_id
     total = db.scalar(select(func.count()).select_from(Finding).where(condition)) or 0
     findings = list(
@@ -239,7 +262,7 @@ def list_scan_findings(
 
 
 @router.get("/findings/{finding_id}", response_model=FindingRead)
-def get_finding(finding_id: int, db: DbSession) -> FindingRead:
+def get_finding(finding_id: int, db: DbSession, current_user: CurrentUser) -> FindingRead:
     finding = db.scalar(
         select(Finding)
         .options(
@@ -251,10 +274,15 @@ def get_finding(finding_id: int, db: DbSession) -> FindingRead:
     )
     if finding is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="finding not found")
+    # Verify ownership through the full chain: Finding → Scan → Api → Project
+    api = db.get(Api, finding.scan.api_id)
+    project = db.get(Project, api.project_id) if api is not None else None
+    if api is None or project is None or project.owner_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="finding not found")
     return _finding_response(finding)
 
 
 @router.get("/scans/{scan_id}/summary", response_model=ScanSummaryRead)
-def get_scan_summary(scan_id: int, db: DbSession) -> ScanSummaryRead:
-    scan = _get_scan(db, scan_id)
+def get_scan_summary(scan_id: int, db: DbSession, current_user: CurrentUser) -> ScanSummaryRead:
+    scan = _get_scan_owned_by(db, scan_id, current_user.id)
     return _scan_summary(scan, _scan_findings(db, scan_id))

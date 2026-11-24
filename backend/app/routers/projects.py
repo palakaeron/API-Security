@@ -14,29 +14,28 @@ from app.routers.schemas import (
     ProjectRead,
     ProjectUpdate,
 )
+from app.security.dependencies import get_current_user
 
 router = APIRouter(prefix="/projects", tags=["projects"])
 DbSession = Annotated[Session, Depends(get_db)]
+CurrentUser = Annotated[User, Depends(get_current_user)]
 
 
-def _get_project(db: Session, project_id: int) -> Project:
+def _get_project_owned_by(db: Session, project_id: int, user_id: int) -> Project:
+    """Load a project by ID, returning 404 if missing or not owned by user_id."""
     project = db.get(Project, project_id)
-    if project is None:
+    if project is None or project.owner_id != user_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="project not found")
     return project
 
 
-def _validate_project_links(db: Session, owner_id: int, org_id: int | None) -> None:
-    if db.get(User, owner_id) is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="owner not found")
-    if org_id is not None and db.get(Organization, org_id) is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="organization not found")
-
-
 @router.post("", response_model=ProjectRead, status_code=status.HTTP_201_CREATED)
-def create_project(payload: ProjectCreate, db: DbSession) -> Project:
-    _validate_project_links(db, payload.owner_id, payload.org_id)
-    project = Project(**payload.model_dump())
+def create_project(
+    payload: ProjectCreate, db: DbSession, current_user: CurrentUser
+) -> Project:
+    if payload.org_id is not None and db.get(Organization, payload.org_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="organization not found")
+    project = Project(name=payload.name, owner_id=current_user.id, org_id=payload.org_id)
     db.add(project)
     db.commit()
     db.refresh(project)
@@ -46,28 +45,30 @@ def create_project(payload: ProjectCreate, db: DbSession) -> Project:
 @router.get("", response_model=ProjectListResponse)
 def list_projects(
     db: DbSession,
+    current_user: CurrentUser,
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> ProjectListResponse:
-    total = db.scalar(select(func.count()).select_from(Project)) or 0
+    condition = Project.owner_id == current_user.id
+    total = db.scalar(select(func.count()).select_from(Project).where(condition)) or 0
     items = list(
         db.scalars(
-            select(Project).order_by(Project.id).offset(offset).limit(limit)
+            select(Project).where(condition).order_by(Project.id).offset(offset).limit(limit)
         ).all()
     )
     return ProjectListResponse(items=items, total=total, limit=limit, offset=offset)
 
 
 @router.get("/{project_id}", response_model=ProjectRead)
-def get_project(project_id: int, db: DbSession) -> Project:
-    return _get_project(db, project_id)
+def get_project(project_id: int, db: DbSession, current_user: CurrentUser) -> Project:
+    return _get_project_owned_by(db, project_id, current_user.id)
 
 
 @router.patch("/{project_id}", response_model=ProjectRead)
 def update_project(
-    project_id: int, payload: ProjectUpdate, db: DbSession
+    project_id: int, payload: ProjectUpdate, db: DbSession, current_user: CurrentUser
 ) -> Project:
-    project = _get_project(db, project_id)
+    project = _get_project_owned_by(db, project_id, current_user.id)
     changes = payload.model_dump(exclude_unset=True)
     if not changes:
         raise HTTPException(
@@ -87,7 +88,7 @@ def update_project(
 
 
 @router.delete("/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_project(project_id: int, db: DbSession) -> None:
-    project = _get_project(db, project_id)
+def delete_project(project_id: int, db: DbSession, current_user: CurrentUser) -> None:
+    project = _get_project_owned_by(db, project_id, current_user.id)
     db.delete(project)
     db.commit()
