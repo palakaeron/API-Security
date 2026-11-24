@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated
 
+import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
@@ -39,7 +40,7 @@ def get_current_user(
         subject = claims.get("sub")
         if not isinstance(subject, str) or not subject.isdecimal() or int(subject) <= 0:
             raise unauthorized
-    except Exception:
+    except (jwt.PyJWTError, ValueError):
         raise unauthorized from None
 
     user = db.get(User, int(subject))

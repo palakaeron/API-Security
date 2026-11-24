@@ -95,3 +95,11 @@ npm run build
 - The project does not execute arbitrary user-supplied code or shell commands.
 - Future stored evidence and logs must sanitize tokens, credentials, and card-like values.
 
+## Authentication security limitations
+
+The following are deliberate omissions scoped to a local development deployment. They are not safe for any network-accessible or multi-user deployment.
+
+**No login rate limiting or account lockout.** The login endpoint (`POST /auth/login`) accepts unlimited attempts. Argon2id's inherent cost (~50–100 ms per attempt) is the only practical constraint. A network-accessible deployment must add per-email attempt throttling or an external rate limiter before any external exposure.
+
+**No token revocation.** Access tokens are stateless HS256 JWTs. Once issued, a token remains valid until its expiry timestamp. Logging out, changing a password, or deleting a user account does not invalidate tokens that are already in circulation. The default token lifetime is 30 minutes (`JWT_ACCESS_TOKEN_MINUTES`). A production deployment would require a token denylist (e.g., a Redis set keyed on `jti`) or short-lived tokens combined with a refresh-token flow to support revocation.
+

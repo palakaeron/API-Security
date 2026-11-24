@@ -20,7 +20,7 @@ import pytest
 from app.database import Base, get_db
 from app.discovery.diff import diff_endpoints
 from app.discovery.models import DiscoveredEndpoint
-from app.discovery.persistence import import_endpoints, metadata
+from app.discovery.persistence import import_endpoints, list_endpoints, metadata
 from app.security.dependencies import get_current_user
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -400,3 +400,67 @@ class TestImportEndpoint:
         r2 = tc.post("/discovery/import", json=payload)
         assert r1.json()["imported"] == 1
         assert r2.json()["imported"] == 0  # duplicate suppressed
+
+
+
+# ── DB session consistency: discovery writes use the request session ──────────
+
+
+class TestDiscoveryWritesUseRequestSession:
+    """Verify that the legacy discovery routes write through the request's
+    database session (db.get_bind()) rather than a separately cached engine.
+
+    The client fixture overrides get_db with a session bound to the temp
+    engine. If the route calls db.get_bind() correctly, the written endpoint
+    rows are readable from that same engine.  If it were calling
+    get_engine(settings.database_url) instead, it would write to the
+    module-level cached engine (a different database in test context).
+    """
+
+    def test_import_discovery_writes_to_request_session_database(self, client) -> None:
+        tc, db_url = client
+        spec = json.dumps(
+            {
+                "openapi": "3.0.3",
+                "paths": {"/request-session-check": {"get": {"responses": {"200": {}}}}},
+            }
+        )
+        response = tc.post(
+            "/discovery/import",
+            json={"api_id": 3, "format": "openapi", "content": spec},
+        )
+        assert response.status_code == 200
+        assert response.json()["imported"] == 1
+
+        # Read back through the same temp engine used by the request session.
+        from sqlalchemy import create_engine as _ce
+
+        engine = _ce(db_url)
+        rows = list_endpoints(engine, 3)
+        paths = [r["path"] for r in rows]
+        assert "/request-session-check" in paths, (
+            "endpoint not found in the request-session database — "
+            "route may be writing to a different engine"
+        )
+
+    def test_record_traffic_writes_to_request_session_database(self, client) -> None:
+        tc, db_url = client
+        response = tc.post(
+            "/discovery/traffic",
+            json={
+                "api_id": 4,
+                "observations": [{"method": "GET", "path": "/traffic-session-check"}],
+            },
+        )
+        assert response.status_code == 200
+        assert response.json()["recorded"] == 1
+
+        from sqlalchemy import create_engine as _ce
+
+        engine = _ce(db_url)
+        rows = list_endpoints(engine, 4)
+        paths = [r["path"] for r in rows]
+        assert "/traffic-session-check" in paths, (
+            "traffic observation not found in the request-session database — "
+            "route may be writing to a different engine"
+        )

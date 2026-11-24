@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.database import get_db, get_engine
+from app.database import get_db
 from app.models import Api, Project, User
 from app.routers import apis, auth, projects, scans
 from app.scan_runner import reconcile_interrupted_scans
@@ -125,7 +125,7 @@ def import_discovery(
         ) from exc
 
     count = import_endpoints(
-        get_engine(settings.database_url), request.api_id, endpoints, source
+        db.get_bind(), request.api_id, endpoints, source
     )
     return {"imported": count, "source": source}
 
@@ -174,7 +174,7 @@ def record_traffic(
         )
 
     count = import_endpoints(
-        get_engine(settings.database_url), request.api_id, endpoints, "traffic"
+        db.get_bind(), request.api_id, endpoints, "traffic"
     )
     return {"recorded": count}
 
@@ -193,7 +193,7 @@ def get_diff(
     from app.discovery.diff import diff_endpoints
 
     _check_api_ownership(db, api_id, current_user.id)
-    result = diff_endpoints(get_engine(settings.database_url), api_id)
+    result = diff_endpoints(db.get_bind(), api_id)
     return {
         "api_id": result.api_id,
         "shadow": [{"path": e.path, "method": e.method} for e in result.shadow],

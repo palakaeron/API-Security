@@ -93,3 +93,72 @@ def test_dependency_rejects_non_numeric_subject(protected_client) -> None:
 
     token = jwt.encode({"sub": "user", "iat": 1, "exp": 4_000_000_000}, secret, algorithm="HS256")
     assert client.get("/probe", headers={"Authorization": f"Bearer {token}"}).status_code == 401
+
+
+def test_dependency_rejects_zero_and_negative_subject(protected_client) -> None:
+    """sub=0 and sub=-1 are syntactically decimal but must be rejected (user IDs start at 1)."""
+    client, _, secret = protected_client
+    import jwt
+
+    for sub_value in ("0", "-1", "-999"):
+        token = jwt.encode(
+            {"sub": sub_value, "iat": 1, "exp": 4_000_000_000}, secret, algorithm="HS256"
+        )
+        response = client.get("/probe", headers={"Authorization": f"Bearer {token}"})
+        assert response.status_code == 401, f"expected 401 for sub={sub_value!r}"
+
+
+@pytest.mark.parametrize(
+    "jwt_secret",
+    [
+        None,                        # completely absent
+        "",                          # empty string
+        "tooshort",                  # well under 32 bytes
+        "exactly-thirty-one-bytes!!", # 31 bytes — one below the minimum
+    ],
+)
+def test_dependency_rejects_unconfigured_or_short_jwt_secret(
+    tmp_path, monkeypatch, jwt_secret
+) -> None:
+    """get_current_user must return 401 when jwt_secret is None or under 32 bytes.
+
+    The secret length guard runs before any token decode attempt, so even a
+    structurally valid token cannot be accepted.
+    """
+    engine = get_engine(f"sqlite:///{tmp_path / 'short-secret.db'}")
+    Base.metadata.create_all(engine)
+
+    monkeypatch.setattr(
+        "app.security.dependencies.get_settings",
+        lambda: type("Settings", (), {"jwt_secret": jwt_secret})(),
+    )
+
+    def override_db():
+        with Session(engine) as db:
+            yield db
+
+    app.dependency_overrides[get_db] = override_db
+
+    probe = FastAPI()
+    probe.dependency_overrides.update(app.dependency_overrides)
+
+    @probe.get("/probe")
+    def protected_probe(user: User = Depends(get_current_user)):  # noqa: B008
+        return {"id": user.id}
+
+    # Build a token signed with a valid secret so the only failure is the
+    # misconfigured server-side secret — not a structurally invalid token.
+    valid_secret = "a-known-good-secret-that-is-at-least-32-bytes"
+    with Session(engine) as db:
+        user = User(email=f"user-{jwt_secret}@example.test", password_hash="hash")
+        db.add(user)
+        db.commit()
+        user_id = user.id
+    token = create_access_token(user_id, valid_secret, 5)
+
+    try:
+        client = TestClient(probe)
+        response = client.get("/probe", headers={"Authorization": f"Bearer {token}"})
+        assert response.status_code == 401
+    finally:
+        app.dependency_overrides.pop(get_db, None)
