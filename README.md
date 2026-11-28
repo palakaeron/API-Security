@@ -70,6 +70,24 @@ The backend is at `http://127.0.0.1:8000`, the UI at `http://127.0.0.1:5173`, an
 
 The lab contains synthetic identities only, and paired `/vuln` and `/secure` behavior for object/function/property authorization, JWT handling, payments, orders, inventory, and GraphQL. The public contract intentionally excludes `/internal/diagnostics` (shadow endpoint); `/v1/*` is a deprecated but reachable zombie set. Exact expected outcomes are in [GROUND_TRUTH.md](lab/GROUND_TRUTH.md).
 
+## Discovery-to-scan workflow
+
+Discovery and scan setup are available through the authenticated HTTP API. Create a project and register its API with the intended `base_url`, then import a document:
+
+```http
+POST /apis/{api_id}/discovery/import
+Authorization: Bearer <access-token>
+Content-Type: application/json
+
+{"format":"openapi","content":"<OpenAPI 3.x document as text>"}
+```
+
+Use `"format":"postman"` for a Postman Collection v2.1 document. The owner can inspect the resulting inventory with `GET /apis/{api_id}/endpoints`; importing the same `(path, method)` more than once into that API does not create duplicates. The `imported` count reports only newly added endpoints.
+
+Create a scan with `POST /apis/{api_id}/scans`. The default misconfiguration scan uses the imported inventory and requires both `GET` and `POST` for each selected path. Other detectors require their configured paths and methods to exist in that API's inventory. Scan creation and result access remain scoped to the owning user and API.
+
+Imports parse endpoint metadata only; they do not fetch URLs or execute Postman scripts. During scanning, requests use the API's registered `base_url`, not a server URL from the imported document, and remain subject to the controlled-target allowlist and HTTP safety checks. Discovery/import is currently an API workflow; the frontend does not yet provide a document-upload or scan-configuration wizard. Traffic ingestion remains a separate way to add observed endpoints to the same API inventory.
+
 ## Verification
 
 ```powershell

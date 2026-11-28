@@ -5,10 +5,16 @@ from __future__ import annotations
 import json
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 
-from app.discovery.models import DiscoveredEndpoint, ImportValidationError
+from app.discovery.models import (
+    DiscoveredEndpoint,
+    ImportValidationError,
+    normalize_endpoint_method,
+    validate_endpoint_path,
+)
 
 HTTP_METHODS = {"get", "post", "put", "patch", "delete", "head", "options"}
 
@@ -32,12 +38,20 @@ def _load_document(content: str | bytes) -> dict[str, Any]:
 
 
 def _auth_from_security(security: Any, schemes: dict[str, Any]) -> str:
-    if not security:
+    if security is None or security == []:
         return "none"
-    if not isinstance(security, list) or not isinstance(security[0], dict):
+    if not isinstance(security, list) or any(
+        not isinstance(item, dict) for item in security
+    ):
         raise ImportValidationError("security declaration must be an array of objects")
+    if not security[0]:
+        return "none"
     name = next(iter(security[0]), None)
-    scheme = schemes.get(name, {})
+    if not isinstance(name, str) or name not in schemes:
+        raise ImportValidationError("security declaration references an unknown scheme")
+    scheme = schemes[name]
+    if not isinstance(scheme, dict):
+        raise ImportValidationError("security scheme must be an object")
     if scheme.get("type") == "apiKey":
         return "api_key"
     if scheme.get("type") == "http" and scheme.get("scheme") == "bearer":
@@ -47,52 +61,86 @@ def _auth_from_security(security: Any, schemes: dict[str, Any]) -> str:
     return "none"
 
 
+def _openapi_parameters(container: dict[str, Any]) -> list[dict[str, Any]]:
+    parameters = container.get("parameters", [])
+    if not isinstance(parameters, list) or any(
+        not isinstance(parameter, dict) for parameter in parameters
+    ):
+        raise ImportValidationError("OpenAPI parameters must be an array of objects")
+    return parameters
+
+
 def parse_openapi(content: str | bytes) -> list[DiscoveredEndpoint]:
     document = _load_document(content)
     if not str(document.get("openapi", "")).startswith("3.") or not isinstance(
         document.get("paths"), dict
     ):
         raise ImportValidationError("OpenAPI 3.x document with paths is required")
-    schemes = document.get("components", {}).get("securitySchemes", {})
+    components = document.get("components", {})
+    if not isinstance(components, dict):
+        raise ImportValidationError("OpenAPI components must be an object")
+    schemes = components.get("securitySchemes", {})
+    if not isinstance(schemes, dict):
+        raise ImportValidationError("OpenAPI security schemes must be an object")
     endpoints = []
     for path, path_item in document["paths"].items():
-        if not isinstance(path, str) or not path.startswith("/") or not isinstance(path_item, dict):
+        path = validate_endpoint_path(path)
+        if not isinstance(path_item, dict):
             raise ImportValidationError("each OpenAPI path must be an object beginning with '/'")
         for method, operation in path_item.items():
+            if not isinstance(method, str):
+                raise ImportValidationError("OpenAPI path item keys must be strings")
             if method.lower() not in HTTP_METHODS:
                 continue
+            method = normalize_endpoint_method(method)
             if not isinstance(operation, dict):
                 raise ImportValidationError("each OpenAPI operation must be an object")
-            parameters = list(path_item.get("parameters", [])) + list(
-                operation.get("parameters", [])
-            )
-            request = (
-                operation.get("requestBody", {}).get("content", {})
-                if isinstance(operation.get("requestBody", {}), dict)
-                else {}
-            )
+            parameters = _openapi_parameters(path_item) + _openapi_parameters(operation)
+            request_body = operation.get("requestBody")
+            if request_body is not None and not isinstance(request_body, dict):
+                raise ImportValidationError("OpenAPI requestBody must be an object")
+            request = request_body.get("content", {}) if request_body is not None else {}
+            if not isinstance(request, dict) or any(
+                not isinstance(media, dict) for media in request.values()
+            ):
+                raise ImportValidationError("OpenAPI request content must be an object")
             request_schema = next(
                 (item.get("schema") for item in request.values() if isinstance(item, dict)), None
             )
+            if request_schema is not None and not isinstance(request_schema, dict):
+                raise ImportValidationError("OpenAPI request schema must be an object")
             responses = operation.get("responses", {})
-            if not isinstance(responses, dict):
+            if not isinstance(responses, dict) or any(
+                not isinstance(response, dict) for response in responses.values()
+            ):
                 raise ImportValidationError("OpenAPI responses must be an object")
+            if any(
+                not isinstance(response.get("content", {}), dict)
+                or any(
+                    not isinstance(media, dict)
+                    for media in response.get("content", {}).values()
+                )
+                for response in responses.values()
+            ):
+                raise ImportValidationError("OpenAPI response content must be an object")
+            deprecated = operation.get("deprecated", False)
+            if not isinstance(deprecated, bool):
+                raise ImportValidationError("OpenAPI deprecated must be a boolean")
             response_schemas = {
                 str(code): value.get("content", {})
                 for code, value in responses.items()
-                if isinstance(value, dict)
             }
             endpoints.append(
                 DiscoveredEndpoint(
                     path,
-                    method.upper(),
+                    method,
                     parameters,
                     request_schema,
                     response_schemas,
                     _auth_from_security(
                         operation.get("security", document.get("security")), schemes
                     ),
-                    bool(operation.get("deprecated")),
+                    deprecated,
                 )
             )
     return endpoints
@@ -105,17 +153,57 @@ def _normalise_postman_path(segments: list[str]) -> str:
     single-brace.  Normalising at parse time means paths from both formats
     can be compared directly.
     """
+    if any(not isinstance(segment, str) for segment in segments):
+        raise ImportValidationError("Postman URL path segments must be strings")
     normalised = [
-        "{" + m.group(1) + "}" if (m := _POSTMAN_VAR.match(seg)) else seg
-        for seg in segments
+        "{" + m.group(1) + "}" if (m := _POSTMAN_VAR.fullmatch(segment)) else segment
+        for segment in segments
     ]
-    return "/" + "/".join(normalised)
+    return validate_endpoint_path("/" + "/".join(normalised))
+
+
+def _postman_string_path(value: str) -> str:
+    try:
+        parsed = urlsplit(value)
+    except ValueError as error:
+        raise ImportValidationError("Postman URL is invalid") from error
+    if parsed.scheme and parsed.scheme.lower() not in {"http", "https"}:
+        raise ImportValidationError("Postman URL must use HTTP or HTTPS")
+    if parsed.scheme and not parsed.netloc:
+        raise ImportValidationError("Postman URL must include a host")
+    path = parsed.path
+    if not parsed.scheme and not parsed.netloc and path and not path.startswith("/"):
+        segments = path.split("/")
+        if len(segments) > 1 and _POSTMAN_VAR.fullmatch(segments[0]):
+            segments = segments[1:]
+        return _normalise_postman_path(segments)
+    return _normalise_postman_path(path.lstrip("/").split("/") if path.strip("/") else [])
+
+
+def _postman_url_path(raw_url: Any) -> str:
+    if isinstance(raw_url, str):
+        return _postman_string_path(raw_url)
+    if not isinstance(raw_url, dict):
+        raise ImportValidationError("Postman request URL must be an object or string")
+    segments = raw_url.get("path")
+    if segments is None:
+        raw = raw_url.get("raw")
+        if isinstance(raw, str):
+            return _postman_string_path(raw)
+        raise ImportValidationError("Postman request URL needs a path")
+    if not isinstance(segments, list):
+        raise ImportValidationError("Postman URL path must be an array")
+    return _normalise_postman_path(segments)
 
 
 def parse_postman(content: str | bytes) -> list[DiscoveredEndpoint]:
     document = _load_document(content)
     info = document.get("info", {})
-    if not isinstance(info, dict) or "/v2.1" not in str(info.get("schema", "")):
+    schema = info.get("schema") if isinstance(info, dict) else None
+    if (
+        not isinstance(schema, str)
+        or re.search(r"/v2\.1(?:\.\d+)?/collection\.json$", schema) is None
+    ):
         raise ImportValidationError("Postman Collection v2.1 document required")
     endpoints: list[DiscoveredEndpoint] = []
 
@@ -131,26 +219,30 @@ def parse_postman(content: str | bytes) -> list[DiscoveredEndpoint]:
             request = item.get("request", {})
             if not isinstance(request, dict):
                 raise ImportValidationError("Postman request must be an object")
-            method = str(request.get("method", "")).upper()
-            raw_url = request.get("url", {})
-            path = (
-                _normalise_postman_path(raw_url.get("path", []))
-                if isinstance(raw_url, dict)
-                else ""
-            )
-            if method not in {m.upper() for m in HTTP_METHODS} or not path or path == "/":
-                raise ImportValidationError("Postman request needs method and URL path")
+            method = normalize_endpoint_method(request.get("method"))
+            path = _postman_url_path(request.get("url"))
             headers = request.get("header", [])
-            auth = request.get("auth", {})
+            if not isinstance(headers, list) or any(
+                not isinstance(header, dict) for header in headers
+            ):
+                raise ImportValidationError("Postman headers must be an array of objects")
+            auth = request.get("auth")
+            if auth is None:
+                auth = {}
+            if not isinstance(auth, dict):
+                raise ImportValidationError("Postman auth must be an object")
+            body = request.get("body")
+            if body is not None and not isinstance(body, dict):
+                raise ImportValidationError("Postman request body must be an object")
             auth_type = {"bearer": "bearer_jwt", "apikey": "api_key", "oauth2": "oauth2"}.get(
-                auth.get("type") if isinstance(auth, dict) else "", "none"
+                auth.get("type", ""), "none"
             )
             endpoints.append(
                 DiscoveredEndpoint(
                     path,
                     method,
-                    headers if isinstance(headers, list) else [],
-                    request.get("body"),
+                    headers,
+                    body,
                     {},
                     auth_type,
                 )

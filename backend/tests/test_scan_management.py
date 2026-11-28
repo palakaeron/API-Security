@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from threading import Barrier, Event, Thread
 from types import SimpleNamespace
 
@@ -49,6 +50,146 @@ def _register_api(client: TestClient, base_url: str = "http://127.0.0.1:8101") -
         json={"name": "Synthetic API", "base_url": base_url},
     ).json()
     return api["id"]
+
+
+@pytest.mark.parametrize(
+    ("document_format", "source", "document"),
+    [
+        (
+            "openapi",
+            "spec",
+            {
+                "openapi": "3.0.3",
+                "paths": {
+                    "/discovered": {
+                        "get": {"responses": {"200": {"description": "ok"}}},
+                        "post": {"responses": {"200": {"description": "ok"}}},
+                    }
+                },
+            },
+        ),
+        (
+            "postman",
+            "postman",
+            {
+                "info": {
+                    "schema": (
+                        "https://schema.getpostman.com/json/collection/v2.1.0/"
+                        "collection.json"
+                    )
+                },
+                "item": [
+                    {"request": {"method": "GET", "url": {"path": ["discovered"]}}},
+                    {"request": {"method": "POST", "url": {"path": ["discovered"]}}},
+                ],
+            },
+        ),
+    ],
+)
+def test_imported_endpoints_are_idempotent_and_used_by_scans(
+    scan_client, monkeypatch, document_format: str, source: str, document: dict
+) -> None:
+    client, engine = scan_client
+    api_id = _register_api(client)
+    payload = {"format": document_format, "content": json.dumps(document)}
+
+    imported = client.post(f"/apis/{api_id}/discovery/import", json=payload)
+
+    assert imported.status_code == 200
+    assert imported.json() == {"api_id": api_id, "imported": 2, "source": source}
+    duplicate = client.post(f"/apis/{api_id}/discovery/import", json=payload)
+    assert duplicate.status_code == 200
+    assert duplicate.json()["imported"] == 0
+    inventory = client.get(f"/apis/{api_id}/endpoints")
+    assert inventory.json()["total"] == 2
+    assert {(item["path"], item["method"]) for item in inventory.json()["items"]} == {
+        ("/discovered", "GET"),
+        ("/discovered", "POST"),
+    }
+
+    monkeypatch.setattr(scans_router, "submit_scan", lambda scan_id: True)
+    scan_response = client.post(f"/apis/{api_id}/scans", json={})
+    assert scan_response.status_code == 202
+    scan_id = scan_response.json()["id"]
+    probed_paths: list[str] = []
+
+    def probe(_detector, _base_url, _policy, probe_path, graphql_path=None):
+        probed_paths.append(probe_path)
+        return DetectorResult(
+            detector_id="misconfiguration",
+            owasp_category=OWASPCategory.MISCONFIGURATION,
+            severity=Severity.INFO,
+            confidence=0.0,
+            vulnerable=False,
+        )
+
+    monkeypatch.setattr("app.scan_runner.MisconfigurationDetector.run", probe)
+    settings = SimpleNamespace(
+        database_url="unused",
+        controlled_target_hosts="127.0.0.1",
+        controlled_target_cidrs="127.0.0.0/8",
+    )
+    monkeypatch.setattr("app.scan_runner.get_settings", lambda: settings)
+    monkeypatch.setattr(
+        "app.scan_runner.get_session_factory", lambda _: sessionmaker(bind=engine)
+    )
+
+    scan_runner.run_scan(scan_id)
+
+    with Session(engine) as db:
+        scan = db.get(Scan, scan_id)
+        assert scan is not None and scan.status == "completed"
+        assert scan.detector_results[0]["detector"] == "misconfiguration"
+        assert scan.detector_results[0]["status"] == "executed"
+    assert probed_paths == ["/discovered"]
+
+
+@pytest.mark.parametrize(
+    ("document_format", "document"),
+    [
+        (
+            "openapi",
+            {
+                "openapi": "3.1.0",
+                "components": None,
+                "paths": {"/users": {"get": {"responses": {}}}},
+            },
+        ),
+        (
+            "postman",
+            {
+                "info": {
+                    "schema": (
+                        "https://schema.getpostman.com/json/collection/v2.1.0/"
+                        "collection.json"
+                    )
+                },
+                "item": [
+                    {
+                        "request": {
+                            "method": "GET",
+                            "url": {"path": ["users", 42]},
+                        }
+                    }
+                ],
+            },
+        ),
+    ],
+)
+def test_malformed_discovery_import_returns_safe_validation_error(
+    scan_client, document_format: str, document: dict
+) -> None:
+    client, _ = scan_client
+    api_id = _register_api(client)
+
+    response = client.post(
+        f"/apis/{api_id}/discovery/import",
+        json={"format": document_format, "content": json.dumps(document)},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"]
+    assert client.get(f"/apis/{api_id}/endpoints").json()["total"] == 0
 
 
 def test_scan_creation_persists_before_scheduling(scan_client, monkeypatch) -> None:

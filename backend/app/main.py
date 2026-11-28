@@ -142,25 +142,25 @@ def record_traffic(
     then stored as a ``source='traffic'`` endpoint row.  Duplicate rows (same
     api_id + path + method) are silently skipped due to the upsert strategy.
     """
-    from app.discovery.models import DiscoveredEndpoint
+    from app.discovery.models import (
+        DiscoveredEndpoint,
+        ImportValidationError,
+        normalize_endpoint_method,
+        validate_endpoint_path,
+    )
     from app.discovery.persistence import import_endpoints
 
     _check_api_ownership(db, request.api_id, current_user.id)
-    valid_methods = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
     endpoints = []
     for obs in request.observations:
-        method = obs.method.upper().strip()
-        path = obs.path.strip()
-        if method not in valid_methods:
+        try:
+            method = normalize_endpoint_method(obs.method)
+            path = validate_endpoint_path(obs.path.strip())
+        except ImportValidationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=f"unsupported HTTP method: {method!r}",
-            )
-        if not path.startswith("/"):
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=f"path must start with '/': {path!r}",
-            )
+                detail=str(exc),
+            ) from exc
         endpoints.append(
             DiscoveredEndpoint(
                 path=path,
