@@ -411,3 +411,28 @@ class DiscoveryImportResponse(BaseModel):
     api_id: int
     imported: int
     source: Literal["spec", "postman"]
+
+
+class FindingStatusUpdate(BaseModel):
+    status: Literal["open", "confirmed", "resolved", "false_positive"]
+
+
+class RemediationCreate(BaseModel):
+    recommendation: str = Field(min_length=1, max_length=10_000)
+    notes: str | None = Field(default=None, max_length=10_000)
+
+
+class RemediationRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    finding_id: int
+    recommendation: str
+    notes: str | None
+    verification_status: str
+    created_at: datetime
+
+
+class RemediationListResponse(BaseModel):
+    items: list[RemediationRead]
+    total: int

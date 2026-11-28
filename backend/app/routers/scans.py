@@ -8,13 +8,17 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.database import get_db
 from app.detectors.sanitiser import sanitise_body
-from app.models import Api, Endpoint, Finding, Project, Scan, ScanHistory, User
+from app.models import Api, Endpoint, Finding, Project, Remediation, Scan, ScanHistory, User
 from app.risk_scoring import aggregate_finding_risk, summarize_detector_coverage
 from app.routers.schemas import (
     EvidenceRead,
     FindingEndpointRead,
     FindingListResponse,
     FindingRead,
+    FindingStatusUpdate,
+    RemediationCreate,
+    RemediationListResponse,
+    RemediationRead,
     ScanCreate,
     ScanHistoryListResponse,
     ScanListResponse,
@@ -286,3 +290,93 @@ def get_finding(finding_id: int, db: DbSession, current_user: CurrentUser) -> Fi
 def get_scan_summary(scan_id: int, db: DbSession, current_user: CurrentUser) -> ScanSummaryRead:
     scan = _get_scan_owned_by(db, scan_id, current_user.id)
     return _scan_summary(scan, _scan_findings(db, scan_id))
+
+
+
+def _get_finding_owned_by(db: Session, finding_id: int, user_id: int) -> Finding:
+    """Load a finding by ID, returning 404 if missing or not owned by user_id.
+
+    Ownership traverses Finding → Scan → Api → Project.
+    """
+    finding = db.scalar(
+        select(Finding)
+        .options(
+            selectinload(Finding.scan),
+            selectinload(Finding.endpoint),
+            selectinload(Finding.evidence),
+        )
+        .where(Finding.id == finding_id)
+    )
+    if finding is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="finding not found")
+    api = db.get(Api, finding.scan.api_id)
+    project = db.get(Project, api.project_id) if api is not None else None
+    if api is None or project is None or project.owner_id != user_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="finding not found")
+    return finding
+
+
+@router.patch("/findings/{finding_id}", response_model=FindingRead)
+def update_finding_status(
+    finding_id: int,
+    payload: FindingStatusUpdate,
+    db: DbSession,
+    current_user: CurrentUser,
+) -> FindingRead:
+    """Update the lifecycle status of a single finding.
+
+    Status applies to this finding only.  The same vulnerability detected in
+    a later scan will appear as a new open finding.
+    """
+    finding = _get_finding_owned_by(db, finding_id, current_user.id)
+    finding.status = payload.status
+    db.commit()
+    db.refresh(finding)
+    return _finding_response(finding)
+
+
+@router.post(
+    "/findings/{finding_id}/remediations",
+    response_model=RemediationRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_remediation(
+    finding_id: int,
+    payload: RemediationCreate,
+    db: DbSession,
+    current_user: CurrentUser,
+) -> Remediation:
+    """Create a remediation record for a finding.
+
+    ``verification_status`` is always set to ``pending`` by the server
+    regardless of any value submitted by the client.
+    """
+    _get_finding_owned_by(db, finding_id, current_user.id)
+    remediation = Remediation(
+        finding_id=finding_id,
+        recommendation=payload.recommendation,
+        notes=payload.notes,
+        verification_status="pending",
+    )
+    db.add(remediation)
+    db.commit()
+    db.refresh(remediation)
+    return remediation
+
+
+@router.get("/findings/{finding_id}/remediations", response_model=RemediationListResponse)
+def list_remediations(
+    finding_id: int,
+    db: DbSession,
+    current_user: CurrentUser,
+) -> RemediationListResponse:
+    """List all remediation records for a finding, ordered by creation time."""
+    _get_finding_owned_by(db, finding_id, current_user.id)
+    items = list(
+        db.scalars(
+            select(Remediation)
+            .where(Remediation.finding_id == finding_id)
+            .order_by(Remediation.created_at, Remediation.id)
+        ).all()
+    )
+    return RemediationListResponse(items=items, total=len(items))

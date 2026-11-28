@@ -261,6 +261,16 @@ class Remediation(Base):
     verification_status: Mapped[str] = mapped_column(
         String(32), nullable=False, server_default="pending"
     )
+    notes: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.current_timestamp()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.current_timestamp(),
+        onupdate=func.current_timestamp(),
+    )
 
     finding: Mapped[Finding] = relationship(back_populates="remediation")
 
