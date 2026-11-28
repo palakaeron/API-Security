@@ -97,9 +97,9 @@ npm run build
 
 ## Authentication security limitations
 
-The following are deliberate omissions scoped to a local development deployment. They are not safe for any network-accessible or multi-user deployment.
+Authentication protections remain limited to the supported local, single-worker deployment. The following limitations make this unsuitable for network-accessible or multi-worker use without additional controls.
 
-**No login rate limiting or account lockout.** The login endpoint (`POST /auth/login`) accepts unlimited attempts. Argon2id's inherent cost (~50–100 ms per attempt) is the only practical constraint. A network-accessible deployment must add per-email attempt throttling or an external rate limiter before any external exposure.
+**Process-local login-attempt throttling.** On the fifth failed login from a direct client address within a rolling 15-minute window, and on later requests from that address, `POST /auth/login` returns HTTP 429 with a `Retry-After` header. Invalid emails and passwords use the same response; a successful login does not count as a failure and clears that address's accumulated failures. Once an address is limited, all login requests from it—including requests with correct credentials—receive 429 until the window expires; clients sharing an address share the same limit. The limiter uses the socket peer address (`request.client.host`), ignores forwarded-IP headers, stores at most 10,000 client entries, and expires old attempts. It is in process memory: it resets on restart and is not shared across workers. The supported one-worker local deployment remains required. This is not a distributed or production-grade rate limiter; deployments behind a proxy need explicit trusted-proxy configuration and a shared limiter before external exposure.
 
 **No token revocation.** Access tokens are stateless HS256 JWTs. Once issued, a token remains valid until its expiry timestamp. Logging out, changing a password, or deleting a user account does not invalidate tokens that are already in circulation. The default token lifetime is 30 minutes (`JWT_ACCESS_TOKEN_MINUTES`). A production deployment would require a token denylist (e.g., a Redis set keyed on `jti`) or short-lived tokens combined with a refresh-token flow to support revocation.
 
