@@ -86,7 +86,20 @@ Use `"format":"postman"` for a Postman Collection v2.1 document. The owner can i
 
 Create a scan with `POST /apis/{api_id}/scans`. The default misconfiguration scan uses the imported inventory and requires both `GET` and `POST` for each selected path. Other detectors require their configured paths and methods to exist in that API's inventory. Scan creation and result access remain scoped to the owning user and API.
 
-Imports parse endpoint metadata only; they do not fetch URLs or execute Postman scripts. During scanning, requests use the API's registered `base_url`, not a server URL from the imported document, and remain subject to the controlled-target allowlist and HTTP safety checks. Discovery/import is currently an API workflow; the frontend does not yet provide a document-upload or scan-configuration wizard. Traffic ingestion remains a separate way to add observed endpoints to the same API inventory.
+Imports parse endpoint metadata only; they do not fetch URLs or execute Postman scripts. During scanning, requests use the API's registered `base_url`, not a server URL from the imported document, and remain subject to the controlled-target allowlist and HTTP safety checks. Traffic ingestion remains a separate way to add observed endpoints to the same API inventory.
+
+## Dashboard and navigation
+
+After starting the frontend and backend, open `http://127.0.0.1:5173` and register or sign in. The access token stays in browser memory only; refreshing the page requires signing in again. Protected dashboard pages redirect to sign-in when no in-memory session exists, and a backend `401` clears the session.
+
+Use the sidebar to move between Dashboard, APIs, Discovery, and Scans:
+
+1. Create a project and register an API with its controlled base URL from **APIs**.
+2. Select the API and use **Discovery** to import an OpenAPI 3.x or Postman Collection v2.1 file. The endpoint inventory is available from the API details page.
+3. Use **Start scan** to run the existing misconfiguration detector against an inventory path that has both `GET` and `POST` operations. The dashboard does not accept a replacement target URL; backend ownership, inventory validation, and target allowlisting remain authoritative.
+4. Open a scan to review its execution state, detector results, summary, and findings. Pending or running scan details refresh automatically; findings link to their existing lifecycle and remediation views.
+
+The dashboard derives project, API, scan, and status totals from authenticated backend responses. It shows recent scan records returned by each API's scan list; it does not estimate missing data. The scan setup currently exposes the credential-free misconfiguration detector only. Credential-dependent detectors remain available through the backend API, but the dashboard intentionally does not collect or display API credentials or authentication tokens. Navigation and tables adapt to narrow screens; wide inventories can scroll horizontally.
 
 ## Verification
 
@@ -101,6 +114,7 @@ pip-audit -r lab/requirements.txt
 
 Set-Location frontend
 npm audit
+npm test
 npm run lint
 npm run build
 ```
