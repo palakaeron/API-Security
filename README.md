@@ -101,6 +101,12 @@ Use the sidebar to move between Dashboard, APIs, Discovery, and Scans:
 
 The dashboard derives project, API, scan, and status totals from authenticated backend responses. It shows recent scan records returned by each API's scan list; it does not estimate missing data. The scan setup currently exposes the credential-free misconfiguration detector only. Credential-dependent detectors remain available through the backend API, but the dashboard intentionally does not collect or display API credentials or authentication tokens. Navigation and tables adapt to narrow screens; wide inventories can scroll horizontally.
 
+## Scan reports and exports
+
+Open a completed scan from **Scans** or an API's scan list to view its report. The report displays the associated API, scan completion time, detectors recorded as executed, the existing risk assessment, counts by finding severity, and each finding's issue code, endpoint, lifecycle status, available description, and remediation records/notes.
+
+Use **Download JSON** for the structured report or **Download CSV** for a spreadsheet-friendly findings export. Both exports require authentication and enforce scan ownership; reports are available only after scan completion. The CSV includes a scan-level row with blank finding columns when a scan has no findings. JSON and CSV include finding status and persisted remediation information but exclude raw evidence, detector details, scan configuration, and API target URLs. Descriptions use the repository's issue-risk rationale when an issue code is known; legacy findings without a known code have no per-finding description. Detector-specific remediation guidance references are not persisted with findings, so the report includes remediation recommendations and notes only when a remediation record exists. The overall assessment may be marked incomplete when the source scan contains unscored findings.
+
 ## Verification
 
 ```powershell

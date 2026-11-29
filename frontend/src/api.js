@@ -14,7 +14,7 @@ function failureMessage(response, payload) {
 }
 
 export function createApiClient({ baseUrl, getToken, fetchImpl = globalThis.fetch }) {
-  async function request(path, options = {}) {
+  async function request(path, options = {}, responseType = "json") {
     const headers = { Accept: "application/json", ...options.headers };
     const token = getToken();
     if (token) headers.Authorization = `Bearer ${token}`;
@@ -36,12 +36,13 @@ export function createApiClient({ baseUrl, getToken, fetchImpl = globalThis.fetc
     }
 
     if (response.status === 204) return null;
-    return response.json();
+    return responseType === "blob" ? response.blob() : response.json();
   }
 
   return {
     request,
     getJson: (path) => request(path),
+    getBlob: (path) => request(path, {}, "blob"),
     postJson: (path, body) => request(path, { method: "POST", body: JSON.stringify(body) }),
     patchJson: (path, body) => request(path, { method: "PATCH", body: JSON.stringify(body) }),
   };

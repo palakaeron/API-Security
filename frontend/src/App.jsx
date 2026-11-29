@@ -18,7 +18,7 @@ function getToken() { return _token; }
 function setToken(t) { _token = t; }
 function clearToken() { _token = null; }
 
-const { getJson, postJson, patchJson } = createApiClient({
+const { getJson, getBlob, postJson, patchJson } = createApiClient({
   baseUrl: API_BASE,
   getToken,
 });
@@ -816,6 +816,131 @@ function ScansPage({ workspace, onNavigate, onRefresh, refreshing }) {
   );
 }
 
+function downloadFile(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
+function ScanReportSection({ scanId, onSessionExpired }) {
+  const [report, setReport] = useState(null);
+  const [state, setState] = useState({ loading: true, error: "" });
+  const [downloading, setDownloading] = useState("");
+  const [downloadError, setDownloadError] = useState("");
+
+  const load = useCallback(async () => {
+    setState({ loading: true, error: "" });
+    try {
+      setReport(await getJson(`/scans/${scanId}/report`));
+      setState({ loading: false, error: "" });
+    } catch (error) {
+      if (error.status === 401) onSessionExpired();
+      else setState({ loading: false, error: error.message || "Could not load the scan report." });
+    }
+  }, [scanId, onSessionExpired]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const downloadJson = () => {
+    setDownloadError("");
+    try {
+      const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
+      downloadFile(blob, `scan-report-${scanId}.json`);
+    } catch (error) {
+      setDownloadError(error.message || "Could not download the JSON report.");
+    }
+  };
+
+  const downloadCsv = async () => {
+    setDownloading("csv");
+    setDownloadError("");
+    try {
+      const blob = await getBlob(`/scans/${scanId}/report.csv`);
+      downloadFile(blob, `scan-report-${scanId}.csv`);
+    } catch (error) {
+      if (error.status === 401) onSessionExpired();
+      else setDownloadError(error.message || "Could not download the CSV report.");
+    } finally {
+      setDownloading("");
+    }
+  };
+
+  return (
+    <section className="panel scan-report">
+      <div className="panel-head">
+        <div><small className="eyebrow">Reporting</small><h2>Completed scan report</h2></div>
+        {report && (
+          <div className="heading-actions">
+            <button className="button secondary" onClick={downloadJson}>Download JSON</button>
+            <button className="button secondary" onClick={downloadCsv} disabled={Boolean(downloading)}>
+              {downloading === "csv" ? "Preparing CSV…" : "Download CSV"}
+            </button>
+          </div>
+        )}
+      </div>
+      {state.loading ? (
+        <State>Loading scan report…</State>
+      ) : state.error ? (
+        <State error><strong>Could not load report</strong><p>{state.error}</p><button className="button secondary" onClick={load}>Retry</button></State>
+      ) : !report ? (
+        <State>The scan report is unavailable.</State>
+      ) : (
+        <div className="report-content">
+          {downloadError && <div className="notice error" role="alert">Export failed: {downloadError}</div>}
+          <div className="report-meta">
+            <span><small>API</small><strong>{report.api.name}</strong></span>
+            <span><small>Completed</small><strong>{report.scan.completed_at ? new Date(report.scan.completed_at).toLocaleString() : "Not recorded"}</strong></span>
+            <span><small>Detectors executed</small><strong>{report.detectors_executed.length ? report.detectors_executed.map(label).join(", ") : "None recorded"}</strong></span>
+          </div>
+          <div className="report-summary">
+            <Metric title="Overall risk score" value={score(report.risk_summary.overall_risk_score)} detail={report.risk_summary.assessment_complete ? "Assessment complete" : "Assessment incomplete"} tone="violet" />
+            <Metric title="Total findings" value={report.risk_summary.total_findings} detail="For this completed scan" />
+            <Metric title="Assessment" value={label(report.risk_summary.assessment_status)} detail={report.risk_summary.scoring_version || "No completed score"} tone="amber" />
+          </div>
+          <div className="report-severity">
+            <h3>Finding counts by severity</h3>
+            <div>{Object.entries(report.severity_counts).map(([severity, count]) => (
+              <span key={severity}><Pill value={severity} /> <strong>{count}</strong></span>
+            ))}</div>
+          </div>
+          {!report.findings.length ? (
+            <State>This completed scan has no findings to report.</State>
+          ) : (
+            <div className="report-findings">
+              {report.findings.map((finding) => (
+                <article className="report-finding" key={finding.id}>
+                  <div className="report-finding-head">
+                    <div><strong>{finding.issue_code || finding.category}</strong><small>{finding.endpoint ? `${finding.endpoint.method} ${finding.endpoint.path}` : "Endpoint information unavailable"}</small></div>
+                    <div><Pill value={finding.severity} /> <Pill value={finding.status} /></div>
+                  </div>
+                  <p>{finding.description || "No per-finding description is available for this legacy finding."}</p>
+                  {finding.remediations.length > 0 && (
+                    <div className="report-remediations">
+                      <strong>Remediation</strong>
+                      {finding.remediations.map((item, index) => (
+                        <div key={`${finding.id}-remediation-${index}`}>
+                          <p>{item.recommendation}</p>
+                          {item.notes && <small>{item.notes}</small>}
+                          <Pill value={item.verification_status} />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </article>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
 function ScanDetailPage({ scanId, onNavigate, onSessionExpired }) {
   const [data, setData] = useState(null);
   const [state, setState] = useState({
@@ -933,6 +1058,9 @@ function ScanDetailPage({ scanId, onNavigate, onSessionExpired }) {
           </table></div></div>
         )}
       </section>
+      {data.scan.status === "completed" && (
+        <ScanReportSection scanId={scanId} onSessionExpired={onSessionExpired} />
+      )}
     </div>
   );
 }

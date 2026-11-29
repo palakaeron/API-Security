@@ -49,3 +49,23 @@ test("API client surfaces validation errors without hiding their status", async 
     return true;
   });
 });
+
+test("API client downloads authenticated binary responses", async () => {
+  let request;
+  const client = createApiClient({
+    baseUrl: "http://api.test",
+    getToken: () => "memory-token",
+    fetchImpl: async (url, options) => {
+      request = { url, options };
+      return new Response("report,csv\r\n", {
+        status: 200,
+        headers: { "Content-Type": "text/csv" },
+      });
+    },
+  });
+
+  const blob = await client.getBlob("/scans/4/report.csv");
+  assert.equal(request.url, "http://api.test/scans/4/report.csv");
+  assert.equal(request.options.headers.Authorization, "Bearer memory-token");
+  assert.equal(await blob.text(), "report,csv\r\n");
+});

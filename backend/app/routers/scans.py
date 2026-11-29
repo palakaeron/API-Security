@@ -1,15 +1,23 @@
 from __future__ import annotations
 
+import csv
+import io
+import json
+import re
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.database import get_db
 from app.detectors.sanitiser import sanitise_body
 from app.models import Api, Endpoint, Finding, Project, Remediation, Scan, ScanHistory, User
-from app.risk_scoring import aggregate_finding_risk, summarize_detector_coverage
+from app.risk_scoring import (
+    aggregate_finding_risk,
+    get_issue_risk_factors,
+    summarize_detector_coverage,
+)
 from app.routers.schemas import (
     EvidenceRead,
     FindingEndpointRead,
@@ -23,6 +31,11 @@ from app.routers.schemas import (
     ScanHistoryListResponse,
     ScanListResponse,
     ScanRead,
+    ScanReportApiRead,
+    ScanReportFindingRead,
+    ScanReportRead,
+    ScanReportRemediationRead,
+    ScanReportScanRead,
     ScanSummaryRead,
     SeverityCounts,
 )
@@ -38,6 +51,10 @@ from app.security.dependencies import get_current_user
 router = APIRouter(tags=["scans"])
 DbSession = Annotated[Session, Depends(get_db)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
+_REPORT_SECRET_RE = re.compile(
+    r"(?i)\b(password|passwd|secret|token|api[_-]?key|credential)\b"
+    r"\s*([:=]\s*|\bis\b\s*)[^\s,;]+"
+)
 
 
 def _get_api_owned_by(db: Session, api_id: int, user_id: int) -> Api:
@@ -151,6 +168,174 @@ def _scan_summary(scan: Scan, findings: list[Finding]) -> ScanSummaryRead:
         assessment_complete=assessment_complete,
         assessment_incomplete=not assessment_complete,
     )
+
+
+def _report_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = sanitise_body(value)
+    return _REPORT_SECRET_RE.sub(r"\1\2[REDACTED]", cleaned)
+
+
+def _scan_report(db: Session, scan: Scan) -> ScanReportRead:
+    api = db.get(Api, scan.api_id)
+    if api is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="scan not found")
+    findings = list(
+        db.scalars(
+            select(Finding)
+            .options(
+                selectinload(Finding.endpoint),
+                selectinload(Finding.remediation),
+            )
+            .where(Finding.scan_id == scan.id)
+            .order_by(Finding.id)
+        ).all()
+    )
+    coverage = summarize_detector_coverage(
+        scan.configuration.get("detectors", []) if scan.configuration else [],
+        scan.detector_results or [],
+    )
+    severity_counts = {
+        "critical": 0,
+        "high": 0,
+        "medium": 0,
+        "low": 0,
+        "informational": 0,
+    }
+    report_findings = []
+    for finding in findings:
+        severity = "informational" if finding.severity == "info" else finding.severity
+        if severity in severity_counts:
+            severity_counts[severity] += 1
+        try:
+            description = (
+                get_issue_risk_factors(finding.issue_code).rationale
+                if finding.issue_code
+                else None
+            )
+        except ValueError:
+            description = None
+        endpoint = (
+            FindingEndpointRead.model_validate(finding.endpoint)
+            if finding.endpoint is not None and finding.endpoint.api_id == scan.api_id
+            else None
+        )
+        report_findings.append(
+            ScanReportFindingRead(
+                id=finding.id,
+                issue_code=_report_text(finding.issue_code),
+                category=_report_text(finding.category) or finding.category,
+                endpoint=(
+                    FindingEndpointRead(
+                        id=endpoint.id,
+                        api_id=endpoint.api_id,
+                        path=_report_text(endpoint.path) or endpoint.path,
+                        method=_report_text(endpoint.method) or endpoint.method,
+                    )
+                    if endpoint is not None
+                    else None
+                ),
+                severity=severity,
+                status=finding.status,
+                description=description,
+                remediations=[
+                    ScanReportRemediationRead(
+                        recommendation=_report_text(item.recommendation) or "",
+                        notes=_report_text(item.notes),
+                        verification_status=item.verification_status,
+                        created_at=item.created_at,
+                    )
+                    for item in sorted(
+                        finding.remediation, key=lambda item: (item.created_at, item.id)
+                    )
+                ],
+            )
+        )
+    return ScanReportRead(
+        scan=ScanReportScanRead(
+            id=scan.id,
+            status="completed",
+            completed_at=scan.completed_at,
+        ),
+        api=ScanReportApiRead(
+            id=api.id,
+            name=_report_text(api.name) or api.name,
+        ),
+        detectors_executed=list(coverage.executed),
+        risk_summary=_scan_summary(scan, findings),
+        severity_counts=SeverityCounts(**severity_counts),
+        findings=report_findings,
+    )
+
+
+def _safe_csv_cell(value: object) -> str:
+    text = "" if value is None else str(value)
+    if text.startswith(("\t", "\r")) or text.lstrip(" \t\r\n").startswith(("=", "+", "-", "@")):
+        return f"'{text}"
+    return text
+
+
+def _scan_report_csv(report: ScanReportRead) -> str:
+    output = io.StringIO(newline="")
+    writer = csv.writer(output, lineterminator="\r\n")
+    writer.writerow(
+        [
+            "scan_id",
+            "api_id",
+            "api_name",
+            "scan_status",
+            "completed_at",
+            "overall_risk_score",
+            "assessment_status",
+            "detectors_executed",
+            "severity_counts",
+            "finding_id",
+            "issue_code",
+            "category",
+            "endpoint_method",
+            "endpoint_path",
+            "severity",
+            "status",
+            "description",
+            "remediations",
+        ]
+    )
+    for finding in report.findings or [None]:
+        remediations = [
+            {
+                "recommendation": item.recommendation,
+                "notes": item.notes,
+                "verification_status": item.verification_status,
+                "created_at": item.created_at.isoformat(),
+            }
+            for item in finding.remediations
+        ] if finding is not None else []
+        endpoint = finding.endpoint if finding is not None else None
+        writer.writerow(
+            _safe_csv_cell(value)
+            for value in [
+                report.scan.id,
+                report.api.id,
+                report.api.name,
+                report.scan.status,
+                report.scan.completed_at.isoformat() if report.scan.completed_at else None,
+                report.risk_summary.overall_risk_score,
+                report.risk_summary.assessment_status,
+                ";".join(report.detectors_executed),
+                json.dumps(report.severity_counts.model_dump(), separators=(",", ":")),
+                finding.id if finding is not None else None,
+                finding.issue_code if finding is not None else None,
+                finding.category if finding is not None else None,
+                endpoint.method if endpoint else None,
+                endpoint.path if endpoint else None,
+                finding.severity if finding is not None else None,
+                finding.status if finding is not None else None,
+                finding.description if finding is not None else None,
+                json.dumps(remediations, ensure_ascii=False),
+            ]
+        )
+    return output.getvalue()
 
 
 @router.post(
@@ -291,6 +476,39 @@ def get_scan_summary(scan_id: int, db: DbSession, current_user: CurrentUser) -> 
     scan = _get_scan_owned_by(db, scan_id, current_user.id)
     return _scan_summary(scan, _scan_findings(db, scan_id))
 
+
+def _get_completed_scan_report(db: Session, scan_id: int, user_id: int) -> ScanReportRead:
+    scan = _get_scan_owned_by(db, scan_id, user_id)
+    if scan.status != "completed":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="scan report is available only for completed scans",
+        )
+    return _scan_report(db, scan)
+
+
+@router.get("/scans/{scan_id}/report", response_model=ScanReportRead)
+def get_scan_report(
+    scan_id: int,
+    db: DbSession,
+    current_user: CurrentUser,
+    response: Response,
+) -> ScanReportRead:
+    report = _get_completed_scan_report(db, scan_id, current_user.id)
+    response.headers["Content-Disposition"] = f'attachment; filename="scan-report-{scan_id}.json"'
+    return report
+
+
+@router.get("/scans/{scan_id}/report.csv")
+def download_scan_report_csv(
+    scan_id: int, db: DbSession, current_user: CurrentUser
+) -> Response:
+    report = _get_completed_scan_report(db, scan_id, current_user.id)
+    return Response(
+        content=_scan_report_csv(report),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="scan-report-{scan_id}.csv"'},
+    )
 
 
 def _get_finding_owned_by(db: Session, finding_id: int, user_id: int) -> Finding:

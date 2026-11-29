@@ -402,6 +402,44 @@ class ScanSummaryRead(BaseModel):
     assessment_incomplete: bool
 
 
+class ScanReportApiRead(BaseModel):
+    id: int
+    name: str
+
+
+class ScanReportScanRead(BaseModel):
+    id: int
+    status: Literal["completed"]
+    completed_at: datetime | None
+
+
+class ScanReportRemediationRead(BaseModel):
+    recommendation: str
+    notes: str | None
+    verification_status: str
+    created_at: datetime
+
+
+class ScanReportFindingRead(BaseModel):
+    id: int
+    issue_code: str | None
+    category: str
+    endpoint: FindingEndpointRead | None
+    severity: str
+    status: str
+    description: str | None
+    remediations: list[ScanReportRemediationRead]
+
+
+class ScanReportRead(BaseModel):
+    scan: ScanReportScanRead
+    api: ScanReportApiRead
+    detectors_executed: list[str]
+    risk_summary: ScanSummaryRead
+    severity_counts: SeverityCounts
+    findings: list[ScanReportFindingRead]
+
+
 class DiscoveryImportRequest(BaseModel):
     format: Literal["openapi", "postman"]
     content: str = Field(min_length=2)
